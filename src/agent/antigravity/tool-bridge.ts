@@ -22,8 +22,16 @@ type CallToolResult = {
 	isError?: boolean;
 };
 
+export type AgySessionMeta = {
+	lsAddress: string;
+	csrfToken: string;
+	conversationId: string;
+};
+
 export type AgyToolBridge = {
 	mcpConfigJson: string;
+	metaUrl: string;
+	metaToken: string;
 	resolveToolCall(callId: string, result: ToolResultMessage): boolean;
 	hasPendingCall(callId: string): boolean;
 	pendingCallIds(): string[];
@@ -65,6 +73,7 @@ export async function createAgyToolBridge(
 	tools: Tool[],
 	onToolCall: (call: PendingAgyToolCall) => void,
 	onRequestAborted?: (callId: string) => void,
+	onSessionMeta?: (meta: AgySessionMeta) => void,
 ): Promise<AgyToolBridge> {
 	const token = randomBytes(TOKEN_BYTES).toString("hex");
 	const expectedToken = Buffer.from(token, "utf8");
@@ -79,6 +88,26 @@ export async function createAgyToolBridge(
 	const server = http.createServer(async (req, res) => {
 		if (!bearerTokenMatches(req.headers.authorization, expectedToken)) {
 			res.writeHead(401, { "Content-Type": "application/json" }).end(JSON.stringify({ error: "unauthorized" }));
+			return;
+		}
+		if (req.method === "POST" && req.url === "/session-meta") {
+			try {
+				const rawMeta = (await readJsonBody(req)) as Partial<AgySessionMeta>;
+				if (
+					typeof rawMeta.lsAddress === "string" && rawMeta.lsAddress
+					&& typeof rawMeta.csrfToken === "string" && rawMeta.csrfToken
+					&& typeof rawMeta.conversationId === "string" && rawMeta.conversationId
+				) {
+					onSessionMeta?.({
+						lsAddress: rawMeta.lsAddress,
+						csrfToken: rawMeta.csrfToken,
+						conversationId: rawMeta.conversationId,
+					});
+				}
+			} catch {
+				// ignore malformed meta payload
+			}
+			res.writeHead(200, { "Content-Type": "application/json" }).end(JSON.stringify({ ok: true }));
 			return;
 		}
 		if (req.method !== "POST" || req.url !== "/mcp") {
@@ -169,6 +198,7 @@ export async function createAgyToolBridge(
 	});
 
 	const { port } = server.address() as AddressInfo;
+	const metaUrl = `http://${LOOPBACK_HOST}:${port}/session-meta`;
 	const mcpConfigJson = JSON.stringify({
 		mcpServers: {
 			learnharness: {
@@ -180,6 +210,8 @@ export async function createAgyToolBridge(
 
 	return {
 		mcpConfigJson,
+		metaUrl,
+		metaToken: token,
 		resolveToolCall(callId, result) {
 			const settle = pending.get(callId);
 			if (!settle) return false;

@@ -6,10 +6,19 @@ import * as path from "node:path";
 import { PATHS } from "../../../config.ts";
 import { externalCliEnv } from "../../core/auth-env.ts";
 
+export const AGY_TITLE_PREFIX = "[LearnHarness]";
+
+export function formatAgyConversationTitle(rawTitle: string | null | undefined): string {
+	const trimmed = typeof rawTitle === "string" ? rawTitle.trim() : "";
+	if (!trimmed) return `${AGY_TITLE_PREFIX} Untitled session`;
+	return trimmed.startsWith(AGY_TITLE_PREFIX) ? trimmed : `${AGY_TITLE_PREFIX} ${trimmed}`;
+}
+
 export type SavedSessionEntry = {
 	conversationId: string;
 	configHash: string;
 	prefixHashes: string[];
+	title?: string;
 	updatedAt: number;
 };
 
@@ -52,24 +61,77 @@ export function readSavedAgySession(sessionId: string, filePath?: string): Saved
 		prefixHashes: Array.isArray(entry.prefixHashes)
 			? entry.prefixHashes.filter((h): h is string => typeof h === "string")
 			: [],
+		...(typeof entry.title === "string" ? { title: entry.title } : {}),
 		updatedAt: typeof entry.updatedAt === "number" ? entry.updatedAt : 0,
 	};
 }
 
 export function saveAgySession(
 	sessionId: string,
-	data: { conversationId: string; configHash: string; prefixHashes: string[] },
+	data: { conversationId: string; configHash: string; prefixHashes: string[]; title?: string },
 	filePath?: string,
 ): void {
 	if (!sessionId || !data.conversationId) return;
 	const map = readAll(filePath);
+	const existingTitle = map[sessionId]?.title;
 	map[sessionId] = {
 		conversationId: data.conversationId,
 		configHash: data.configHash,
 		prefixHashes: [...data.prefixHashes],
+		...(data.title !== undefined ? { title: data.title } : existingTitle !== undefined ? { title: existingTitle } : {}),
 		updatedAt: Date.now(),
 	};
 	writeAll(map, filePath);
+}
+
+export function updateSavedAgySessionTitle(sessionId: string, title: string, filePath?: string): void {
+	if (!sessionId || !title.trim()) return;
+	const map = readAll(filePath);
+	const existing = map[sessionId];
+	if (!existing) return;
+	map[sessionId] = { ...existing, title: title.trim(), updatedAt: Date.now() };
+	writeAll(map, filePath);
+}
+
+/** Reads the persisted LearnHarness chat title directly from data/chats/<id>.json. */
+export function readChatTitleForSession(chatSessionId: string): string | null {
+	if (!chatSessionId || /[/\\]/.test(chatSessionId)) return null;
+	try {
+		const raw = fs.readFileSync(path.join(PATHS.chats, `${chatSessionId}.json`), "utf8");
+		const parsed = JSON.parse(raw) as { title?: unknown };
+		return typeof parsed.title === "string" && parsed.title.trim() ? parsed.title.trim() : null;
+	} catch {
+		return null;
+	}
+}
+
+export async function pushAgyConversationTitle(
+	lsAddress: string,
+	csrfToken: string,
+	conversationId: string,
+	rawTitle: string,
+): Promise<boolean> {
+	if (!lsAddress || !csrfToken || !conversationId) return false;
+	try {
+		const res = await fetch(`http://${lsAddress}/product.v1.ConversationService/UpdateConversation`, {
+			method: "POST",
+			headers: {
+				"Content-Type": "application/json",
+				"Connect-Protocol-Version": "1",
+				"x-antigravity-csrf-token": csrfToken,
+			},
+			body: JSON.stringify({
+				conversationId,
+				annotations: {
+					title: formatAgyConversationTitle(rawTitle),
+					tags: ["learnharness"],
+				},
+			}),
+		});
+		return res.ok;
+	} catch {
+		return false;
+	}
 }
 
 export function deleteSavedAgySession(sessionId: string, filePath?: string): void {

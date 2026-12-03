@@ -1,8 +1,11 @@
 import { discoverAntigravityModels, inspectAntigravityInstallation } from "../agent/antigravity/installation.ts";
 import { setDiscoveredAntigravityModels } from "../agent/antigravity/provider.ts";
+import { syncAntigravitySessionTitle } from "../agent/antigravity/stream.ts";
 import { initAuthEnv } from "./keys.ts";
 import { subscriptionRequestOrigin } from "./web-subscription-http.ts";
 import { antigravityEnabled } from "./antigravity-config.ts";
+
+export { syncAntigravitySessionTitle };
 
 /** The Settings status seam: initialize provenance before any child env is copied. */
 export async function antigravityInstallationStatus() {

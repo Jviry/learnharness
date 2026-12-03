@@ -10,8 +10,10 @@ import { parseAgyModelsOutput } from "../src/agent/antigravity/provider.ts";
 import {
 	canResumeSavedAgySession,
 	deleteSavedAgySession,
+	formatAgyConversationTitle,
 	readSavedAgySession,
 	saveAgySession,
+	updateSavedAgySessionTitle,
 } from "../src/agent/antigravity/sessions.ts";
 import { resolveAgyModelId } from "../src/agent/antigravity/stream.ts";
 import { createAgyToolBridge } from "../src/agent/antigravity/tool-bridge.ts";
@@ -209,6 +211,12 @@ test("saved Antigravity sessions persist and validate --resume prefixes", () => 
 		assert.equal(canResumeSavedAgySession(saved, "cfg-1", ["u:edited", "a:hello", "u:next"], ["user", "assistant", "user"]), false);
 		// Non-user trailing message
 		assert.equal(canResumeSavedAgySession(saved, "cfg-1", ["u:hi", "a:hello", "a:retry"], ["user", "assistant", "assistant"]), false);
+
+		assert.equal(formatAgyConversationTitle("Origin of Hydrosphere"), "[LearnHarness] Origin of Hydrosphere");
+		assert.equal(formatAgyConversationTitle("[LearnHarness] Already prefixed"), "[LearnHarness] Already prefixed");
+		assert.equal(formatAgyConversationTitle("   "), "[LearnHarness] Untitled session");
+		updateSavedAgySessionTitle("chat-1", "Renamed Topic", file);
+		assert.equal(readSavedAgySession("chat-1", file)?.title, "Renamed Topic");
 
 		deleteSavedAgySession("chat-1", file);
 		assert.equal(readSavedAgySession("chat-1", file), null);
