@@ -1,0 +1,57 @@
+name: Build & Publish Linux AppImage
+
+on:
+  push:
+    branches: [main]
+    paths-ignore:
+      - "docs/**"
+      - "*.md"
+  workflow_dispatch:
+
+concurrency:
+  group: appimage-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: write
+
+jobs:
+  appimage:
+    name: Linux AppImage (x64)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version: "26"
+          cache: npm
+
+      - run: npm ci
+      - run: npm run plugins:setup
+
+      - name: Stamp CI semver for electron-updater
+        run: |
+          BASE_MM="$(node -p 'const [maj, min] = require("./package.json").version.split("."); `${maj}.${min}`')"
+          VERSION="${BASE_MM}.${{ github.run_number }}"
+          npm version --no-git-tag-version "$VERSION"
+          echo "APP_VERSION=$VERSION" >> "$GITHUB_ENV"
+
+      - run: npm run build
+      - run: node scripts/build-server.mjs
+
+      - name: Build & publish AppImage to GitHub Releases
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: npx electron-builder --linux AppImage --x64 --publish always
+
+      - name: Upload AppImage artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: learnharness-linux-x64-${{ env.APP_VERSION }}
+          retention-days: 7
+          path: |
+            dist/*.AppImage
+            dist/*.blockmap
+            dist/latest-linux.yml
