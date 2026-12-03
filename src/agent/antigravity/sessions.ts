@@ -6,8 +6,10 @@ import * as path from "node:path";
 import { PATHS } from "../../../config.ts";
 import { externalCliEnv } from "../../core/auth-env.ts";
 
-type SavedSessionEntry = {
+export type SavedSessionEntry = {
 	conversationId: string;
+	configHash: string;
+	prefixHashes: string[];
 	updatedAt: number;
 };
 
@@ -39,21 +41,38 @@ function writeAll(map: SavedSessionMap, filePath = sessionsFilePath()): void {
 	}
 }
 
-export function readSavedAgyConversationId(sessionId: string, filePath?: string): string | null {
+export function readSavedAgySession(sessionId: string, filePath?: string): SavedSessionEntry | null {
 	const entry = readAll(filePath)[sessionId];
-	return typeof entry?.conversationId === "string" && entry.conversationId.length > 0
-		? entry.conversationId
-		: null;
+	if (!entry || typeof entry.conversationId !== "string" || entry.conversationId.length === 0) {
+		return null;
+	}
+	return {
+		conversationId: entry.conversationId,
+		configHash: typeof entry.configHash === "string" ? entry.configHash : "",
+		prefixHashes: Array.isArray(entry.prefixHashes)
+			? entry.prefixHashes.filter((h): h is string => typeof h === "string")
+			: [],
+		updatedAt: typeof entry.updatedAt === "number" ? entry.updatedAt : 0,
+	};
 }
 
-export function saveAgyConversationId(sessionId: string, conversationId: string, filePath?: string): void {
-	if (!sessionId || !conversationId) return;
+export function saveAgySession(
+	sessionId: string,
+	data: { conversationId: string; configHash: string; prefixHashes: string[] },
+	filePath?: string,
+): void {
+	if (!sessionId || !data.conversationId) return;
 	const map = readAll(filePath);
-	map[sessionId] = { conversationId, updatedAt: Date.now() };
+	map[sessionId] = {
+		conversationId: data.conversationId,
+		configHash: data.configHash,
+		prefixHashes: [...data.prefixHashes],
+		updatedAt: Date.now(),
+	};
 	writeAll(map, filePath);
 }
 
-export function deleteSavedAgyConversationId(sessionId: string, filePath?: string): void {
+export function deleteSavedAgySession(sessionId: string, filePath?: string): void {
 	if (!sessionId) return;
 	const map = readAll(filePath);
 	if (!(sessionId in map)) return;
@@ -61,7 +80,34 @@ export function deleteSavedAgyConversationId(sessionId: string, filePath?: strin
 	writeAll(map, filePath);
 }
 
-/** Fire-and-forget cleanup for ephemeral background-job conversations (extractor, auditor, etc.). */
+/**
+ * Returns true only when the saved agy conversation still matches the current
+ * model/prompt/tools configuration AND the current conversation is a strict
+ * user-message extension of the saved transcript prefix.
+ */
+export function canResumeSavedAgySession(
+	saved: SavedSessionEntry | null,
+	configHash: string,
+	currentMessageHashes: string[],
+	currentRoles: string[],
+): boolean {
+	if (!saved || !saved.conversationId || !saved.configHash || saved.configHash !== configHash) {
+		return false;
+	}
+	const prev = saved.prefixHashes;
+	if (prev.length === 0 || currentMessageHashes.length <= prev.length) {
+		return false;
+	}
+	for (let i = 0; i < prev.length; i += 1) {
+		if (currentMessageHashes[i] !== prev[i]) return false;
+	}
+	for (let i = prev.length; i < currentRoles.length; i += 1) {
+		if (currentRoles[i] !== "user") return false;
+	}
+	return true;
+}
+
+/** Fire-and-forget cleanup for ephemeral or replaced agy conversations. */
 export function cleanEphemeralAgyConversation(binary: string, conversationId: string): void {
 	if (!conversationId) return;
 	execFile(

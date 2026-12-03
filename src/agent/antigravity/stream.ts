@@ -1,7 +1,7 @@
 import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
 import { createHash } from "node:crypto";
 import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
-import { tmpdir } from "node:os";
+import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
 import { createInterface } from "node:readline";
 
@@ -28,12 +28,14 @@ import { externalCliEnv } from "../../core/auth-env.ts";
 import { getAntigravityBinary } from "./binary.ts";
 import { parseAgyCliLine, type AgyUsage } from "./cli-events.ts";
 import {
+	canResumeSavedAgySession,
 	cleanEphemeralAgyConversation,
-	deleteSavedAgyConversationId,
-	readSavedAgyConversationId,
-	saveAgyConversationId,
+	deleteSavedAgySession,
+	readSavedAgySession,
+	saveAgySession,
 } from "./sessions.ts";
 import { createAgyToolBridge, type AgyToolBridge, type PendingAgyToolCall } from "./tool-bridge.ts";
+import { buildHooksConfigJson, buildToolGuardScript, LEARNHARNESS_MCP_SERVER_NAME } from "./tool-guard.ts";
 
 const IDLE_TIMEOUT_MS = 10 * 60_000;
 const TOOL_BATCH_DELAY_MS = 50;
@@ -277,7 +279,7 @@ class LiveAgySession {
 
 		child.on("close", (code) => {
 			if (this.resumedFromSaved && !this.receivedAnyOutput && this.chatSessionId) {
-				deleteSavedAgyConversationId(this.chatSessionId);
+				deleteSavedAgySession(this.chatSessionId);
 			}
 			if (this.turn && !this.turn.settled) {
 				const detail = this.stderrBuf.trim();
@@ -371,7 +373,11 @@ class LiveAgySession {
 			if (event.type === "init" && event.conversationId) {
 				this.agyConversationId = event.conversationId;
 				if (!this.ephemeral && this.chatSessionId) {
-					saveAgyConversationId(this.chatSessionId, event.conversationId);
+					saveAgySession(this.chatSessionId, {
+						conversationId: event.conversationId,
+						configHash: this.fingerprint,
+						prefixHashes: this.lastPrefixFingerprints,
+					});
 				}
 			} else if (event.type === "textDelta") {
 				this.receivedAnyOutput = true;
@@ -403,6 +409,13 @@ class LiveAgySession {
 				}
 				turn.output.stopReason = "stop";
 				this.lastPrefixFingerprints.push(messageFingerprint(turn.output));
+				if (!this.ephemeral && this.chatSessionId && this.agyConversationId) {
+					saveAgySession(this.chatSessionId, {
+						conversationId: this.agyConversationId,
+						configHash: this.fingerprint,
+						prefixHashes: this.lastPrefixFingerprints,
+					});
+				}
 				this.detachTurn();
 				turn.stream.push({ type: "done", reason: "stop", message: turn.output });
 				turn.stream.end();
@@ -416,7 +429,7 @@ class LiveAgySession {
 				return;
 			} else if (event.type === "resultError") {
 				if (this.resumedFromSaved && !this.receivedAnyOutput && this.chatSessionId) {
-					deleteSavedAgyConversationId(this.chatSessionId);
+					deleteSavedAgySession(this.chatSessionId);
 				}
 				this.failTurn(event.message);
 				void this.destroy();
@@ -540,16 +553,6 @@ function findWarmSessionForNextTurn(
 	return null;
 }
 
-function getTrailingUserMessages(conversation: Message[]): Message[] {
-	const trailing: Message[] = [];
-	for (let i = conversation.length - 1; i >= 0; i -= 1) {
-		const msg = conversation[i];
-		if (msg?.role !== "user") break;
-		trailing.unshift(msg);
-	}
-	return trailing;
-}
-
 export function antigravityStream(isBackground: () => boolean = () => false): StreamFunction<Api, SimpleStreamOptions> {
 	return (
 		model: Model<Api>,
@@ -610,23 +613,39 @@ export function antigravityStream(isBackground: () => boolean = () => false): St
 				return;
 			}
 
-			const savedConversationId = chatSessionId ? readSavedAgyConversationId(chatSessionId) : null;
-			const trailingUsers = savedConversationId ? getTrailingUserMessages(conversation) : [];
-			const resumingSaved = Boolean(savedConversationId && trailingUsers.length > 0);
+			const currentMessageHashes = conversation.map(messageFingerprint);
+			const currentRoles = conversation.map((m) => m.role);
+			const savedSession = chatSessionId ? readSavedAgySession(chatSessionId) : null;
+			const resumingSaved = canResumeSavedAgySession(savedSession, fp, currentMessageHashes, currentRoles);
+			const resumeConversationId = resumingSaved && savedSession ? savedSession.conversationId : null;
+			const deltaUserMessages = resumingSaved && savedSession
+				? conversation.slice(savedSession.prefixHashes.length)
+				: [];
+
+			// If a previous agy conversation existed for this chat but diverged
+			// (e.g. Prober -> Teacher transition, compaction, edit/retry, or model change),
+			// replace it cleanly so /resume still keeps 1 conversation per LearnHarness chat.
+			if (!resumingSaved && savedSession && chatSessionId) {
+				deleteSavedAgySession(chatSessionId);
+				cleanEphemeralAgyConversation(binary, savedSession.conversationId);
+			}
 
 			const cwd = await mkdtemp(join(tmpdir(), "antigravity-lh-"));
 			const attachmentsDir = join(cwd, "attachments");
 			const attachments = createAttachmentWriter(attachmentsDir);
+			const mcpSchemaDir = join(homedir(), ".gemini", "antigravity-cli", "mcp", LEARNHARNESS_MCP_SERVER_NAME);
 			let bridge: AgyToolBridge | null = null;
 			let session: LiveAgySession | null = null;
 
 			try {
 				const prompt = resumingSaved
-					? (await Promise.all(trailingUsers.map((m) => (m.role === "user" ? extractText(m.content, attachments) : "")))).filter(Boolean).join("\n\n")
+					? (await Promise.all(deltaUserMessages.map((m) => (m.role === "user" ? extractText(m.content, attachments) : "")))).filter(Boolean).join("\n\n")
 					: await formatConversationPrompt(messages, attachments);
 				const pluginDir = join(cwd, ".agents", "plugins", "learnharness");
 				await mkdir(join(pluginDir, "rules"), { recursive: true });
 				await writeFile(join(pluginDir, "plugin.json"), JSON.stringify({ name: "learnharness" }), "utf8");
+				await writeFile(join(pluginDir, "hooks.json"), buildHooksConfigJson(), "utf8");
+				await writeFile(join(pluginDir, "tool-guard.mjs"), buildToolGuardScript(attachmentsDir, mcpSchemaDir), "utf8");
 				await writeFile(
 					join(pluginDir, "rules", "AGENTS.md"),
 					buildRulesFile(systemPrompt, tools, attachmentsDir),
@@ -641,7 +660,8 @@ export function antigravityStream(isBackground: () => boolean = () => false): St
 				}
 
 				const args = [
-					...(resumingSaved && savedConversationId ? ["--resume", savedConversationId] : []),
+					...(resumeConversationId ? ["--resume", resumeConversationId] : []),
+					"--sandbox",
 					"--input-format", "stream-json",
 					"--output-format", "stream-json",
 					"--disable-slash-commands",
