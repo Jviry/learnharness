@@ -6,9 +6,16 @@ import test from "node:test";
 
 import { parseAgyCliLine } from "../src/agent/antigravity/cli-events.ts";
 import { inspectAntigravityInstallation } from "../src/agent/antigravity/installation.ts";
-import { deleteSavedAgyConversationId, readSavedAgyConversationId, saveAgyConversationId } from "../src/agent/antigravity/sessions.ts";
+import { parseAgyModelsOutput } from "../src/agent/antigravity/provider.ts";
+import {
+	canResumeSavedAgySession,
+	deleteSavedAgySession,
+	readSavedAgySession,
+	saveAgySession,
+} from "../src/agent/antigravity/sessions.ts";
 import { resolveAgyModelId } from "../src/agent/antigravity/stream.ts";
 import { createAgyToolBridge } from "../src/agent/antigravity/tool-bridge.ts";
+import { evaluateToolGuard, LEARNHARNESS_MCP_SERVER_NAME } from "../src/agent/antigravity/tool-guard.ts";
 
 test("parseAgyCliLine parses init, text deltas, usage, and result", () => {
 	assert.deepEqual(
@@ -49,6 +56,37 @@ test("resolveAgyModelId maps base models and thinking levels", () => {
 	assert.equal(resolveAgyModelId("gemini-4-neon-high", "low"), "gemini-4-neon-high");
 });
 
+test("parseAgyModelsOutput groups tiered models and hides unsupported thinking levels", () => {
+	const raw = [
+		"\r⠋ Fetching available models...\rgemini-4-neon-high             Gemini 4 Neon (High)",
+		"gemini-4-neon-xhigh            Gemini 4 Neon (XHigh)",
+		"gemini-4-neon-medium           Gemini 4 Neon (Medium)",
+		"gemini-4-neon-low              Gemini 4 Neon (Low)",
+		"gemini-4-carbon-medium         Gemini 4 Carbon (Medium)",
+		"gemini-4-carbon-high           Gemini 4 Carbon (High)",
+		"gemini-4-carbon-low            Gemini 4 Carbon (Low)",
+		"claude-opus-5-5-high           Claude Opus 5.5 (High)",
+	].join("\n");
+
+	const models = parseAgyModelsOutput(raw);
+	const neon = models.find((m) => m.id === "gemini-4-neon");
+	const carbon = models.find((m) => m.id === "gemini-4-carbon");
+	const opus = models.find((m) => m.id === "claude-opus-5-5");
+
+	assert.equal(neon?.name, "Gemini 4 Neon");
+	assert.equal(neon?.thinkingLevelMap?.xhigh, "xhigh");
+	assert.equal(neon?.thinkingLevelMap?.max, null);
+
+	assert.equal(carbon?.name, "Gemini 4 Carbon");
+	assert.equal(carbon?.thinkingLevelMap?.high, "high");
+	assert.equal(carbon?.thinkingLevelMap?.xhigh, null);
+	assert.equal(carbon?.thinkingLevelMap?.max, null);
+
+	assert.equal(opus?.name, "Claude Opus 5.5 (Antigravity)");
+	assert.equal(opus?.thinkingLevelMap?.low, null);
+	assert.equal(opus?.thinkingLevelMap?.high, "high");
+});
+
 test("inspectAntigravityInstallation classifies version states", async () => {
 	const ok = await inspectAntigravityInstallation(() => "/usr/local/bin/agy", async () => "1.5.22\n");
 	assert.equal(ok.state, "meets-minimum");
@@ -59,6 +97,36 @@ test("inspectAntigravityInstallation classifies version states", async () => {
 
 	const missing = await inspectAntigravityInstallation(() => null, async () => "1.5.22");
 	assert.equal(missing.state, "not-found");
+});
+
+test("evaluateToolGuard allows LearnHarness MCP and attachments, denies everything else", () => {
+	const attachmentsDir = "/tmp/antigravity-lh-123/attachments";
+	const mcpSchemaDir = "/home/user/.gemini/antigravity-cli/mcp/learnharness_learnharness";
+
+	assert.equal(
+		evaluateToolGuard({ toolCall: { name: "call_mcp_tool", args: { ServerName: LEARNHARNESS_MCP_SERVER_NAME } } }, attachmentsDir, mcpSchemaDir).decision,
+		"allow",
+	);
+	assert.equal(
+		evaluateToolGuard({ toolCall: { name: "call_mcp_tool", args: { ServerName: "notion" } } }, attachmentsDir, mcpSchemaDir).decision,
+		"deny",
+	);
+	assert.equal(
+		evaluateToolGuard({ toolCall: { name: "read_file", args: { Path: "/tmp/antigravity-lh-123/attachments/attachment-1.png" } } }, attachmentsDir, mcpSchemaDir).decision,
+		"allow",
+	);
+	assert.equal(
+		evaluateToolGuard({ toolCall: { name: "read_file", args: { Path: "/tmp/antigravity-lh-123/attachments/../../etc/passwd" } } }, attachmentsDir, mcpSchemaDir).decision,
+		"deny",
+	);
+	assert.equal(
+		evaluateToolGuard({ toolCall: { name: "run_command", args: { CommandLine: "rm -rf /" } } }, attachmentsDir, mcpSchemaDir).decision,
+		"deny",
+	);
+	assert.equal(
+		evaluateToolGuard({ toolCall: { name: "write_file", args: { Path: "/tmp/x" } } }, attachmentsDir, mcpSchemaDir).decision,
+		"deny",
+	);
 });
 
 test("createAgyToolBridge enforces bearer auth and holds/resolves tool calls", async () => {
@@ -114,15 +182,27 @@ test("createAgyToolBridge enforces bearer auth and holds/resolves tool calls", a
 	}
 });
 
-test("saved Antigravity conversation IDs persist and delete cleanly", () => {
+test("saved Antigravity sessions persist and validate --resume prefixes", () => {
 	const dir = mkdtempSync(join(tmpdir(), "agy-sessions-test-"));
 	const file = join(dir, "antigravity-sessions.json");
 	try {
-		assert.equal(readSavedAgyConversationId("chat-1", file), null);
-		saveAgyConversationId("chat-1", "conv-abc", file);
-		assert.equal(readSavedAgyConversationId("chat-1", file), "conv-abc");
-		deleteSavedAgyConversationId("chat-1", file);
-		assert.equal(readSavedAgyConversationId("chat-1", file), null);
+		assert.equal(readSavedAgySession("chat-1", file), null);
+		saveAgySession("chat-1", { conversationId: "conv-abc", configHash: "cfg-1", prefixHashes: ["u:hi", "a:hello"] }, file);
+		const saved = readSavedAgySession("chat-1", file);
+		assert.equal(saved?.conversationId, "conv-abc");
+		assert.deepEqual(saved?.prefixHashes, ["u:hi", "a:hello"]);
+
+		// Valid next user turn
+		assert.equal(canResumeSavedAgySession(saved, "cfg-1", ["u:hi", "a:hello", "u:next"], ["user", "assistant", "user"]), true);
+		// Config/phase changed (e.g. Prober -> Teacher or model switch)
+		assert.equal(canResumeSavedAgySession(saved, "cfg-2", ["u:hi", "a:hello", "u:next"], ["user", "assistant", "user"]), false);
+		// Prefix edited or compacted
+		assert.equal(canResumeSavedAgySession(saved, "cfg-1", ["u:edited", "a:hello", "u:next"], ["user", "assistant", "user"]), false);
+		// Non-user trailing message
+		assert.equal(canResumeSavedAgySession(saved, "cfg-1", ["u:hi", "a:hello", "a:retry"], ["user", "assistant", "assistant"]), false);
+
+		deleteSavedAgySession("chat-1", file);
+		assert.equal(readSavedAgySession("chat-1", file), null);
 	} finally {
 		rmSync(dir, { recursive: true, force: true });
 	}
