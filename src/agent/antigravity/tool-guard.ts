@@ -1,6 +1,7 @@
 import * as path from "node:path";
 
 export const LEARNHARNESS_MCP_SERVER_NAME = "learnharness_learnharness";
+export const LEARNHARNESS_EAGER_TOOL_PREFIX = `mcp_${LEARNHARNESS_MCP_SERVER_NAME}_`;
 
 export interface PreToolUsePayload {
 	toolCall?: {
@@ -28,6 +29,10 @@ export function evaluateToolGuard(
 ): ToolGuardDecision {
 	const name = payload.toolCall?.name ?? "";
 	const args = payload.toolCall?.args ?? {};
+
+	if (name.startsWith(LEARNHARNESS_EAGER_TOOL_PREFIX)) {
+		return { decision: "allow" };
+	}
 
 	if (name === "call_mcp_tool") {
 		const serverName = typeof args.ServerName === "string" ? args.ServerName : "";
@@ -89,12 +94,14 @@ export function buildHooksConfigJson(): string {
 
 export function buildToolGuardScript(attachmentsDir: string, mcpSchemaDir: string): string {
 	const allowedServer = JSON.stringify(LEARNHARNESS_MCP_SERVER_NAME);
+	const allowedEagerPrefix = JSON.stringify(LEARNHARNESS_EAGER_TOOL_PREFIX);
 	const allowedAttachments = JSON.stringify(path.resolve(attachmentsDir));
 	const allowedMcpSchemas = JSON.stringify(path.resolve(mcpSchemaDir));
 
 	return `import path from "node:path";
 
 const ALLOWED_SERVER = ${allowedServer};
+const ALLOWED_EAGER_PREFIX = ${allowedEagerPrefix};
 const ATTACHMENTS_DIR = ${allowedAttachments};
 const MCP_SCHEMA_DIR = ${allowedMcpSchemas};
 
@@ -116,6 +123,11 @@ try {
 
 const name = payload?.toolCall?.name ?? "";
 const args = payload?.toolCall?.args ?? {};
+
+if (name.startsWith(ALLOWED_EAGER_PREFIX)) {
+	process.stdout.write(JSON.stringify({ decision: "allow" }));
+	process.exit(0);
+}
 
 if (name === "call_mcp_tool") {
 	const server = typeof args.ServerName === "string" ? args.ServerName : "";
