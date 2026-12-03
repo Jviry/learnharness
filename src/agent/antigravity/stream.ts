@@ -164,17 +164,14 @@ function buildRulesFile(systemPrompt: string, tools: Tool[], attachmentsDir: str
 	const attachmentRule = `Exception: you MAY use \`read_file\` solely to inspect attached images/PDFs under \`${attachmentsDir}\`.`;
 
 	if (tools.length > 0) {
-		const toolList = tools
-			.map((tool) => `- \`${tool.name}\`: ${tool.description}\n  Parameters: ${JSON.stringify(tool.parameters)}`)
-			.join("\n");
+		const toolNames = tools.map((tool) => `\`${tool.name}\` → \`mcp_learnharness_learnharness_${tool.name}\``).join(", ");
 		sections.push(
 			[
 				"## LearnHarness Tool Rules (STRICT)",
 				`You are running inside LearnHarness. Do NOT use built-in coding, file, terminal, or browser tools. ${attachmentRule}`,
-				"To call a LearnHarness tool, use `call_mcp_tool` directly with `ServerName: \"learnharness_learnharness\"`, `ToolName: \"<tool_name>\"`, and `Arguments: { ... }`.",
-				"All LearnHarness tool parameter schemas are already provided in full below—do NOT call `read_file` on any `.json` schema files before calling `call_mcp_tool`.",
-				"Available LearnHarness tools:",
-				toolList,
+				"Every LearnHarness tool is eagerly registered as a native top-level function with the prefix `mcp_learnharness_learnharness_` (e.g., call `mcp_learnharness_learnharness_probe`, `mcp_learnharness_learnharness_question`, etc. directly—do NOT use `call_mcp_tool` or `read_file` on schema files).",
+				"Whenever the teaching instructions above call for a diagnostic probe, understanding check, prediction quiz, plan update, or visual, ALWAYS invoke the corresponding `mcp_learnharness_learnharness_<tool>` function instead of writing it only in plain text.",
+				`Tool mapping: ${toolNames}`,
 			].join("\n\n"),
 		);
 	} else {

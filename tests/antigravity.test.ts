@@ -15,7 +15,7 @@ import {
 } from "../src/agent/antigravity/sessions.ts";
 import { resolveAgyModelId } from "../src/agent/antigravity/stream.ts";
 import { createAgyToolBridge } from "../src/agent/antigravity/tool-bridge.ts";
-import { evaluateToolGuard, LEARNHARNESS_MCP_SERVER_NAME } from "../src/agent/antigravity/tool-guard.ts";
+import { evaluateToolGuard, LEARNHARNESS_EAGER_TOOL_PREFIX, LEARNHARNESS_MCP_SERVER_NAME } from "../src/agent/antigravity/tool-guard.ts";
 
 test("parseAgyCliLine parses init, text deltas, usage, and result", () => {
 	assert.deepEqual(
@@ -104,6 +104,14 @@ test("evaluateToolGuard allows LearnHarness MCP and attachments, denies everythi
 	const mcpSchemaDir = "/home/user/.gemini/antigravity-cli/mcp/learnharness_learnharness";
 
 	assert.equal(
+		evaluateToolGuard({ toolCall: { name: `${LEARNHARNESS_EAGER_TOOL_PREFIX}question`, args: {} } }, attachmentsDir, mcpSchemaDir).decision,
+		"allow",
+	);
+	assert.equal(
+		evaluateToolGuard({ toolCall: { name: "mcp_notion_search", args: {} } }, attachmentsDir, mcpSchemaDir).decision,
+		"deny",
+	);
+	assert.equal(
 		evaluateToolGuard({ toolCall: { name: "call_mcp_tool", args: { ServerName: LEARNHARNESS_MCP_SERVER_NAME } } }, attachmentsDir, mcpSchemaDir).decision,
 		"allow",
 	);
@@ -165,8 +173,9 @@ test("createAgyToolBridge enforces bearer auth and holds/resolves tool calls", a
 			body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list", params: {} }),
 		});
 		assert.equal(listRes.status, 200);
-		const listJson = (await listRes.json()) as { result: { tools: { name: string }[] } };
+		const listJson = (await listRes.json()) as { result: { tools: { name: string; _meta?: Record<string, unknown> }[] } };
 		assert.equal(listJson.result.tools[0]?.name, "ping");
+		assert.equal(listJson.result.tools[0]?._meta?.["antigravity/alwaysLoad"], true);
 
 		const callRes = await fetch(url, {
 			method: "POST",

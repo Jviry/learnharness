@@ -72,6 +72,7 @@ export async function createAgyToolBridge(
 	const mcpTools = tools.map((tool) => ({
 		name: tool.name,
 		description: tool.description,
+		_meta: { "antigravity/alwaysLoad": true },
 		inputSchema: tool.parameters,
 	}));
 
