@@ -64,6 +64,7 @@ function readJsonBody(req: http.IncomingMessage): Promise<unknown> {
 export async function createAgyToolBridge(
 	tools: Tool[],
 	onToolCall: (call: PendingAgyToolCall) => void,
+	onRequestAborted?: (callId: string) => void,
 ): Promise<AgyToolBridge> {
 	const token = randomBytes(TOKEN_BYTES).toString("hex");
 	const expectedToken = Buffer.from(token, "utf8");
@@ -130,14 +131,15 @@ export async function createAgyToolBridge(
 
 				const result = await new Promise<CallToolResult>((resolve) => {
 					const onClose = () => {
-						if (!pending.has(id)) return;
+						if (res.writableEnded || !pending.has(id)) return;
 						pending.delete(id);
+						onRequestAborted?.(id);
 						resolve({ content: [{ type: "text", text: "MCP request closed" }], isError: true });
 					};
-					req.on("close", onClose);
+					res.on("close", onClose);
 					pending.set(id, (toolResult) => {
 						pending.delete(id);
-						req.off("close", onClose);
+						res.off("close", onClose);
 						resolve(toolResult);
 					});
 					onToolCall({ id, name, arguments: args });
@@ -151,6 +153,11 @@ export async function createAgyToolBridge(
 				sendResult({});
 		}
 	});
+
+	// Held MCP calls (e.g. learner questions) can stay open for minutes.
+	server.requestTimeout = 0;
+	server.headersTimeout = 0;
+	server.keepAliveTimeout = 0;
 
 	await new Promise<void>((resolve, reject) => {
 		server.once("error", reject);
