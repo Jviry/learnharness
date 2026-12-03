@@ -31,11 +31,20 @@ import {
 	canResumeSavedAgySession,
 	cleanEphemeralAgyConversation,
 	deleteSavedAgySession,
+	formatAgyConversationTitle,
+	pushAgyConversationTitle,
+	readChatTitleForSession,
 	readSavedAgySession,
 	saveAgySession,
+	updateSavedAgySessionTitle,
 } from "./sessions.ts";
-import { createAgyToolBridge, type AgyToolBridge, type PendingAgyToolCall } from "./tool-bridge.ts";
-import { buildHooksConfigJson, buildToolGuardScript, LEARNHARNESS_MCP_SERVER_NAME } from "./tool-guard.ts";
+import { createAgyToolBridge, type AgySessionMeta, type AgyToolBridge, type PendingAgyToolCall } from "./tool-bridge.ts";
+import {
+	buildHooksConfigJson,
+	buildTitleSyncScript,
+	buildToolGuardScript,
+	LEARNHARNESS_MCP_SERVER_NAME,
+} from "./tool-guard.ts";
 
 const IDLE_TIMEOUT_MS = 10 * 60_000;
 const TOOL_BATCH_DELAY_MS = 50;
@@ -234,6 +243,9 @@ class LiveAgySession {
 	readonly chatSessionId: string | undefined;
 	readonly resumedFromSaved: boolean;
 	agyConversationId: string | null = null;
+	lsAddress: string | null = null;
+	csrfToken: string | null = null;
+	lastSyncedTitle: string | null = null;
 	lastPrefixFingerprints: string[] = [];
 	lastUsedAt = Date.now();
 	private turn: ActiveTurn | null = null;
@@ -284,6 +296,21 @@ class LiveAgySession {
 			}
 			void this.destroy();
 		});
+	}
+
+	recordSessionMeta(meta: AgySessionMeta): void {
+		this.lsAddress = meta.lsAddress;
+		this.csrfToken = meta.csrfToken;
+		if (meta.conversationId) this.agyConversationId = meta.conversationId;
+	}
+
+	async syncTitle(rawTitle: string): Promise<void> {
+		const formatted = formatAgyConversationTitle(rawTitle);
+		if (this.lastSyncedTitle === formatted) return;
+		if (this.lsAddress && this.csrfToken && this.agyConversationId) {
+			const ok = await pushAgyConversationTitle(this.lsAddress, this.csrfToken, this.agyConversationId, formatted);
+			if (ok) this.lastSyncedTitle = formatted;
+		}
 	}
 
 	isIdleForNextUserTurn(): boolean {
@@ -500,6 +527,19 @@ class LiveAgySession {
 
 const liveSessions = new Set<LiveAgySession>();
 
+/** Updates the saved title for a LearnHarness chat and pushes it live to any warm agy session. */
+export async function syncAntigravitySessionTitle(chatSessionId: string, newTitle: string): Promise<void> {
+	if (!chatSessionId || !newTitle.trim()) return;
+	updateSavedAgySessionTitle(chatSessionId, newTitle);
+	const tasks: Promise<void>[] = [];
+	for (const session of liveSessions) {
+		if (!session.ephemeral && session.chatSessionId === chatSessionId) {
+			tasks.push(session.syncTitle(newTitle));
+		}
+	}
+	await Promise.all(tasks);
+}
+
 function evictExcessWarmSessions(): void {
 	const idle = [...liveSessions]
 		.filter((s) => s.isIdleForNextUserTurn())
@@ -585,6 +625,10 @@ export function antigravityStream(isBackground: () => boolean = () => false): St
 			const warm = ephemeral ? null : findWarmSessionForNextTurn(fp, conversation);
 			if (warm) {
 				try {
+					if (chatSessionId) {
+						const latestTitle = readChatTitleForSession(chatSessionId);
+						if (latestTitle) void warm.session.syncTitle(latestTitle);
+					}
 					const deltaParts: string[] = [];
 					for (const msg of warm.newMessages) {
 						if (msg.role === "user") {
@@ -641,7 +685,6 @@ export function antigravityStream(isBackground: () => boolean = () => false): St
 				const pluginDir = join(cwd, ".agents", "plugins", "learnharness");
 				await mkdir(join(pluginDir, "rules"), { recursive: true });
 				await writeFile(join(pluginDir, "plugin.json"), JSON.stringify({ name: "learnharness" }), "utf8");
-				await writeFile(join(pluginDir, "hooks.json"), buildHooksConfigJson(), "utf8");
 				await writeFile(join(pluginDir, "tool-guard.mjs"), buildToolGuardScript(attachmentsDir, mcpSchemaDir), "utf8");
 				await writeFile(
 					join(pluginDir, "rules", "AGENTS.md"),
@@ -649,7 +692,7 @@ export function antigravityStream(isBackground: () => boolean = () => false): St
 					"utf8",
 				);
 
-				if (tools.length > 0) {
+				if (tools.length > 0 || !ephemeral) {
 					bridge = await createAgyToolBridge(
 						tools,
 						(call) => {
@@ -661,8 +704,26 @@ export function antigravityStream(isBackground: () => boolean = () => false): St
 							// when the learner answers, streamAntigravity will replay cleanly.
 							if (session) void session.destroy();
 						},
+						(meta) => {
+							session?.recordSessionMeta(meta);
+						},
 					);
-					await writeFile(join(pluginDir, "mcp_config.json"), bridge.mcpConfigJson, "utf8");
+					if (tools.length > 0) {
+						await writeFile(join(pluginDir, "mcp_config.json"), bridge.mcpConfigJson, "utf8");
+					}
+				}
+
+				const includeTitleSync = !ephemeral && Boolean(chatSessionId);
+				await writeFile(join(pluginDir, "hooks.json"), buildHooksConfigJson(includeTitleSync), "utf8");
+				const formattedTitle = includeTitleSync && chatSessionId
+					? formatAgyConversationTitle(readChatTitleForSession(chatSessionId) ?? savedSession?.title)
+					: null;
+				if (includeTitleSync && formattedTitle) {
+					await writeFile(
+						join(pluginDir, "sync-title.mjs"),
+						buildTitleSyncScript(formattedTitle, bridge?.metaUrl, bridge?.metaToken),
+						"utf8",
+					);
 				}
 
 				const args = [
@@ -688,6 +749,7 @@ export function antigravityStream(isBackground: () => boolean = () => false): St
 					chatSessionId,
 					resumedFromSaved: resumingSaved,
 				});
+				if (formattedTitle) session.lastSyncedTitle = formattedTitle;
 				session.lastPrefixFingerprints = conversation.map(messageFingerprint);
 				liveSessions.add(session);
 				session.attachTurn(model, stream, options?.signal);
