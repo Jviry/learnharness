@@ -1,4 +1,5 @@
-import { inspectAntigravityInstallation } from "../agent/antigravity/installation.ts";
+import { discoverAntigravityModels, inspectAntigravityInstallation } from "../agent/antigravity/installation.ts";
+import { setDiscoveredAntigravityModels } from "../agent/antigravity/provider.ts";
 import { initAuthEnv } from "./keys.ts";
 import { subscriptionRequestOrigin } from "./web-subscription-http.ts";
 import { antigravityEnabled } from "./antigravity-config.ts";
@@ -6,7 +7,12 @@ import { antigravityEnabled } from "./antigravity-config.ts";
 /** The Settings status seam: initialize provenance before any child env is copied. */
 export async function antigravityInstallationStatus() {
 	initAuthEnv();
-	return inspectAntigravityInstallation();
+	const [status, models] = await Promise.all([
+		inspectAntigravityInstallation(),
+		discoverAntigravityModels(),
+	]);
+	if (models.length > 0) setDiscoveredAntigravityModels(models);
+	return status;
 }
 
 export async function antigravityInstallationResponse(

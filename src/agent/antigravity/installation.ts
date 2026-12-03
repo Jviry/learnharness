@@ -1,8 +1,10 @@
 import { execFile } from "node:child_process";
 import { tmpdir } from "node:os";
+import type { Api, Model } from "@earendil-works/pi-ai";
 import { externalCliEnv } from "../../core/auth-env.ts";
 import { ANTIGRAVITY_MINIMUM_VERSION, type AntigravityStatus } from "../../core/contracts/antigravity.ts";
 import { getAntigravityBinary } from "./binary.ts";
+import { parseAgyModelsOutput } from "./provider.ts";
 
 export type ReadAntigravityVersion = (binary: string) => Promise<string>;
 
@@ -13,6 +15,25 @@ export const readAntigravityVersion: ReadAntigravityVersion = (binary) => new Pr
 		timeout: 5_000, killSignal: "SIGKILL", maxBuffer: 4_096,
 	}, (error, stdout) => error ? reject(error) : resolve(stdout));
 });
+
+/** Best-effort live model catalog discovery via `agy models`. */
+export async function discoverAntigravityModels(
+	findBinary: () => string | null = getAntigravityBinary,
+): Promise<Model<Api>[]> {
+	const binary = findBinary();
+	if (!binary) return [];
+	try {
+		const stdout = await new Promise<string>((resolve, reject) => {
+			execFile(binary, ["models"], {
+				cwd: tmpdir(), env: externalCliEnv(), windowsHide: true,
+				timeout: 8_000, killSignal: "SIGKILL", maxBuffer: 65_536,
+			}, (error, out) => error ? reject(error) : resolve(out));
+		});
+		return parseAgyModelsOutput(stdout);
+	} catch {
+		return [];
+	}
+}
 
 export async function inspectAntigravityInstallation(
 	findBinary: () => string | null = getAntigravityBinary,
