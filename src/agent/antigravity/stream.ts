@@ -653,9 +653,18 @@ export function antigravityStream(isBackground: () => boolean = () => false): St
 				);
 
 				if (tools.length > 0) {
-					bridge = await createAgyToolBridge(tools, (call) => {
-						session?.handleToolCall(call);
-					});
+					bridge = await createAgyToolBridge(
+						tools,
+						(call) => {
+							session?.handleToolCall(call);
+						},
+						() => {
+							// agy's MCP client timed out while waiting for LearnHarness/learner.
+							// Retire this idle process cleanly so it cannot emit a timeout message;
+							// when the learner answers, streamAntigravity will replay cleanly.
+							if (session) void session.destroy();
+						},
+					);
 					await writeFile(join(pluginDir, "mcp_config.json"), bridge.mcpConfigJson, "utf8");
 				}
 
