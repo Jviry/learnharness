@@ -207,6 +207,8 @@ export async function startDictationSession(config: DictationRunConfig, events: 
 		const response = await fetch("/api/stt/local", { signal });
 		const status = await response.json() as { model?: { state?: string } };
 		if (!response.ok || status.model?.state !== "ready") throw new DictationSetupError("Download the Parakeet speech model", "dictation");
+	} else if (config.engine === "voxtype") {
+		// Voxtype uses the local CLI configuration directly; availability is verified by the server route.
 	} else if (config.engine === "custom") {
 		if (!config.customBaseUrl || !config.customModel) throw new DictationSetupError("Set up the transcription server", "dictation");
 	} else {
