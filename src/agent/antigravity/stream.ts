@@ -110,7 +110,7 @@ interface AttachmentWriter {
 	hasAttachments(): boolean;
 }
 
-function createAttachmentWriter(attachmentsDir: string): AttachmentWriter {
+export function createAttachmentWriter(attachmentsDir: string): AttachmentWriter {
 	let count = 0;
 	let dirCreated = false;
 	return {
@@ -144,6 +144,31 @@ async function extractText(content: string | (TextContent | ImageContent)[], att
 	return parts.join("\n");
 }
 
+/**
+ * Antigravity CLI does not render MCP `image` tool-result blocks into model vision.
+ * Materialize any returned images into the session's allowed attachments directory
+ * so the model can inspect them via its native `read_file` tool.
+ */
+export async function materializeToolResultImages(
+	result: ToolResultMessage,
+	attachments: AttachmentWriter,
+): Promise<ToolResultMessage> {
+	if (!result.content.some((block) => block.type === "image")) return result;
+	const content: (TextContent | ImageContent)[] = [];
+	for (const block of result.content) {
+		if (block.type === "text") {
+			content.push(block);
+		} else {
+			const filePath = await attachments.writeImage(block);
+			content.push({
+				type: "text",
+				text: `[attached ${block.mimeType} saved at: ${filePath} — inspect it with read_file]`,
+			});
+		}
+	}
+	return { ...result, content };
+}
+
 async function formatConversationPrompt(messages: Message[], attachments: AttachmentWriter): Promise<string> {
 	const conversation = messages.filter((m) => m.role !== "system");
 	if (conversation.length === 1 && conversation[0]?.role === "user") {
@@ -170,7 +195,7 @@ function buildRulesFile(systemPrompt: string, tools: Tool[], attachmentsDir: str
 	const sections: string[] = [];
 	if (systemPrompt.trim()) sections.push(systemPrompt.trim());
 
-	const attachmentRule = `Exception: you MAY use \`read_file\` solely to inspect attached images/PDFs under \`${attachmentsDir}\`.`;
+	const attachmentRule = `Exception: you MAY use \`read_file\` solely to inspect attached images/PDFs under \`${attachmentsDir}\`. Whenever a message or LearnHarness tool result says an image was saved under \`${attachmentsDir}\`, call \`read_file\` on that path to view it.`;
 
 	if (tools.length > 0) {
 		const toolNames = tools.map((tool) => `\`${tool.name}\` → \`mcp_learnharness_learnharness_${tool.name}\``).join(", ");
@@ -608,7 +633,8 @@ export function antigravityStream(isBackground: () => boolean = () => false): St
 				existingForTool.lastPrefixFingerprints = conversation.map(messageFingerprint);
 				existingForTool.attachTurn(model, stream, options?.signal);
 				for (const result of trailingResults) {
-					existingForTool.bridge.resolveToolCall(result.toolCallId, result);
+					const bridged = await materializeToolResultImages(result, existingForTool.attachments);
+					existingForTool.bridge.resolveToolCall(result.toolCallId, bridged);
 				}
 				return;
 			}

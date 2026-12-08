@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
@@ -15,7 +15,7 @@ import {
 	saveAgySession,
 	updateSavedAgySessionTitle,
 } from "../src/agent/antigravity/sessions.ts";
-import { resolveAgyModelId } from "../src/agent/antigravity/stream.ts";
+import { createAttachmentWriter, materializeToolResultImages, resolveAgyModelId } from "../src/agent/antigravity/stream.ts";
 import { createAgyToolBridge } from "../src/agent/antigravity/tool-bridge.ts";
 import { evaluateToolGuard, LEARNHARNESS_EAGER_TOOL_PREFIX, LEARNHARNESS_MCP_SERVER_NAME } from "../src/agent/antigravity/tool-guard.ts";
 
@@ -220,6 +220,41 @@ test("saved Antigravity sessions persist and validate --resume prefixes", () => 
 
 		deleteSavedAgySession("chat-1", file);
 		assert.equal(readSavedAgySession("chat-1", file), null);
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+test("materializeToolResultImages saves tool-returned images into attachmentsDir for read_file", async () => {
+	const dir = mkdtempSync(join(tmpdir(), "agy-attachments-test-"));
+	const attachmentsDir = join(dir, "attachments");
+	try {
+		const writer = createAttachmentWriter(attachmentsDir);
+		const pngBytes = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+		const result = await materializeToolResultImages({
+			role: "toolResult",
+			toolCallId: "tc-1",
+			toolName: "read",
+			content: [
+				{ type: "text", text: "Read image file [image/png]" },
+				{ type: "image", data: pngBytes.toString("base64"), mimeType: "image/png" },
+			],
+			isError: false,
+			timestamp: Date.now(),
+		}, writer);
+
+		assert.equal(result.content.length, 2);
+		assert.equal(result.content[0]?.type, "text");
+		assert.equal(result.content[1]?.type, "text");
+		const hint = result.content[1]?.type === "text" ? result.content[1].text : "";
+		const expectedPath = join(attachmentsDir, "attachment-1.png");
+		assert.ok(hint.includes(expectedPath));
+		assert.ok(hint.includes("read_file"));
+		assert.deepEqual(readFileSync(expectedPath), pngBytes);
+		assert.equal(
+			evaluateToolGuard({ toolCall: { name: "read_file", args: { Path: expectedPath } } }, attachmentsDir).decision,
+			"allow",
+		);
 	} finally {
 		rmSync(dir, { recursive: true, force: true });
 	}
