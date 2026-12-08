@@ -8,6 +8,7 @@ import { apiRequestRefusal } from "./desktop-access.ts";
 import { customSttKey } from "./custom-stt-key.ts";
 import { keyValue } from "./keys.ts";
 import { transcribeParakeet } from "./local-stt/http.ts";
+import { transcribeVoxtype, VoxtypeError } from "./voxtype-stt.ts";
 
 type Config = Required<DictationSettings>;
 const HEADER_LIMIT = 8192;
@@ -129,7 +130,14 @@ function wav(pcm: Uint8Array<ArrayBuffer>): Blob {
 
 /** POST handler shared by the dynamic batch routes. Dependency injection is
  * limited to the transport and on-device inference for offline tests. */
-export async function batchTranscriptionPost(request: Request, engine: string, deps = { fetchFn: fetch, local: transcribeParakeet }): Promise<Response> {
+export async function batchTranscriptionPost(
+	request: Request,
+	engine: string,
+	deps: { fetchFn?: typeof fetch; local?: typeof transcribeParakeet; voxtype?: typeof transcribeVoxtype } = {},
+): Promise<Response> {
+	const fetchFn = deps.fetchFn ?? fetch;
+	const local = deps.local ?? transcribeParakeet;
+	const voxtype = deps.voxtype ?? transcribeVoxtype;
 	const refusal = apiRequestRefusal(request);
 	if (refusal) return failure(refusal, 403);
 	if (!isDictationEngineId(engine) || engine === "deepgram") return failure("Unknown batch dictation engine.", 404);
@@ -155,7 +163,12 @@ export async function batchTranscriptionPost(request: Request, engine: string, d
 	try {
 		signal.throwIfAborted();
 		if (engine === "parakeet") {
-			const text = await deps.local(pcm, signal);
+			const text = await local(pcm, signal);
+			signal.throwIfAborted();
+			return response({ text });
+		}
+		if (engine === "voxtype") {
+			const text = await voxtype(pcm, batchDictationLanguageHint(config.language), signal);
 			signal.throwIfAborted();
 			return response({ text });
 		}
@@ -171,7 +184,7 @@ export async function batchTranscriptionPost(request: Request, engine: string, d
 		form.append("response_format", "json");
 		const languageHint = batchDictationLanguageHint(config.language);
 		if (languageHint) form.append("language", languageHint);
-		const upstream = await deps.fetchFn(endpoint, {
+		const upstream = await fetchFn(endpoint, {
 			method: "POST", redirect: "error", cache: "no-store", signal,
 			headers: key ? { Authorization: `Bearer ${key.trim()}` } : undefined,
 			body: form,
@@ -186,8 +199,9 @@ export async function batchTranscriptionPost(request: Request, engine: string, d
 		const result = JSON.parse(new TextDecoder().decode(await readBytes(upstream, RESPONSE_LIMIT, signal))) as { text?: unknown } | null;
 		if (!result || typeof result.text !== "string") return failure(`${label} returned an invalid transcription.`, 502);
 		return response({ text: result.text });
-	} catch {
+	} catch (error) {
 		if (request.signal.aborted) return failure("Dictation cancelled.", 499);
+		if (error instanceof VoxtypeError) return failure(error.message, error.status);
 		if (signal.aborted) return failure("Transcription timed out.", 504);
 		return failure("Transcription could not be completed. Check your dictation provider settings and try again.", 502);
 	}

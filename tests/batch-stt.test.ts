@@ -13,6 +13,7 @@ process.env.LH_DATA_DIR = path.join(tmp, "data");
 process.env.LH_IGNORE_ENV_KEYS = "1";
 fs.writeFileSync(authFile, "{}");
 const { batchTranscriptionPost } = await import("../src/server/batch-stt.ts");
+const { parseVoxtypeTranscribeStdout, VoxtypeError } = await import("../src/server/voxtype-stt.ts");
 const { customSttKeyGet, customSttKeyMutation } = await import("../src/server/custom-stt-key.ts");
 const { writeSettings } = await import("../src/store/settings.ts");
 const { authStore, writeCustomSttAuth } = await import("../src/store/auth.ts");
@@ -330,4 +331,50 @@ test("custom credential mutations refuse cross-origin requests and preserve corr
 	fs.writeFileSync(authFile, "{malformed");
 	assert.equal((await mutation("PUT", { baseUrl: base, key: "secret" })).status, 500);
 	assert.equal(fs.readFileSync(authFile, "utf8"), "{malformed");
+});
+
+test("parseVoxtypeTranscribeStdout strips CLI header lines and preserves transcript", () => {
+	const raw = [
+		'Loading audio file: "/tmp/lh-voxtype-abc/dictation.wav"',
+		"Audio format: 16000 Hz, 1 channel(s), Int",
+		"Processing 32000 samples (2.00s)...",
+		"",
+		"Hello from Voxtype.",
+		"",
+	].join("\n");
+	assert.equal(parseVoxtypeTranscribeStdout(raw), "Hello from Voxtype.");
+	assert.equal(parseVoxtypeTranscribeStdout("Plain transcript\n"), "Plain transcript");
+});
+
+test("batchTranscriptionPost routes voxtype engine with base language hint and surfaces CLI errors", async () => {
+	const voxtypeConfig: Required<DictationSettings> = { ...defaults, engine: "voxtype", language: "en-US" };
+	writeSettings({ version: 1, dictation: voxtypeConfig });
+	let seenLanguage: string | undefined;
+	const okRes = await batchTranscriptionPost(recording(voxtypeConfig), "voxtype", {
+		voxtype: async (_pcm, language) => {
+			seenLanguage = language;
+			return "local voxtype text";
+		},
+	});
+	assert.equal(okRes.status, 200);
+	assert.deepEqual(await okRes.json(), { text: "local voxtype text" });
+	assert.equal(seenLanguage, "en");
+
+	const autoConfig: Required<DictationSettings> = { ...defaults, engine: "voxtype", language: "multi" };
+	writeSettings({ version: 1, dictation: autoConfig });
+	seenLanguage = "sentinel";
+	const autoRes = await batchTranscriptionPost(recording(autoConfig), "voxtype", {
+		voxtype: async (_pcm, language) => {
+			seenLanguage = language;
+			return "auto text";
+		},
+	});
+	assert.equal(autoRes.status, 200);
+	assert.equal(seenLanguage, undefined);
+
+	const missingRes = await batchTranscriptionPost(recording(autoConfig), "voxtype", {
+		voxtype: async () => { throw new VoxtypeError("Voxtype CLI was not found in PATH.", 503); },
+	});
+	assert.equal(missingRes.status, 503);
+	assert.deepEqual(await missingRes.json(), { message: "Voxtype CLI was not found in PATH." });
 });
