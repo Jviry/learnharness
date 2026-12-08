@@ -293,8 +293,8 @@ export function verifyConfigAssumptions(config: unknown, pkg: unknown): { ok: tr
 		}
 	}
 	const publish = Array.isArray(config.publish) ? config.publish[0] : undefined;
-	if (!isPlainObject(publish) || publish.provider !== "github" || publish.releaseType !== "draft") {
-		bad(`publish[0] must be the github provider with releaseType "draft" (${JSON.stringify(config.publish)}) — uploads would not land in the draft`);
+	if (!isPlainObject(publish) || publish.provider !== "github" || (publish.releaseType !== "draft" && publish.releaseType !== "release")) {
+		bad(`publish[0] must be the github provider with releaseType "draft" or "release" (${JSON.stringify(config.publish)}) — uploads would not land in the draft`);
 	}
 	if (errors.length > 0) {
 		errors.push("packaging config drifted from the verified shapes — re-derive the expected assets in scripts/verify-release.ts");
