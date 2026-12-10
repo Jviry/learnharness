@@ -567,6 +567,31 @@ class LiveAgySession {
 		}
 	}
 
+	private waitForExit(): Promise<void> {
+		if (this.child.exitCode !== null || this.child.signalCode !== null) {
+			return Promise.resolve();
+		}
+		return new Promise((resolve) => {
+			let done = false;
+			const finish = () => {
+				if (done) return;
+				done = true;
+				clearTimeout(killTimer);
+				this.child.off("close", finish);
+				resolve();
+			};
+			const killTimer = setTimeout(() => {
+				try {
+					this.child.kill("SIGKILL");
+				} catch {
+					// ignore
+				}
+				setTimeout(finish, 250);
+			}, 3_000);
+			this.child.once("close", finish);
+		});
+	}
+
 	async destroy(): Promise<void> {
 		if (this.closed) return;
 		this.closed = true;
@@ -582,6 +607,7 @@ class LiveAgySession {
 		} catch {
 			// ignore
 		}
+		await this.waitForExit();
 		if (this.bridge) {
 			await this.bridge.close().catch(() => {});
 		}
@@ -736,6 +762,10 @@ export function antigravityStream(isBackground: () => boolean = () => false): St
 			// replace it cleanly so /resume still keeps 1 conversation per LearnHarness chat.
 			if (!resumingSaved && savedSession && chatSessionId) {
 				deleteSavedAgySession(chatSessionId);
+				const oldWarm = [...liveSessions].filter(
+					(s) => s.agyConversationId === savedSession.conversationId || s.chatSessionId === chatSessionId,
+				);
+				await Promise.all(oldWarm.map((s) => s.destroy()));
 				cleanEphemeralAgyConversation(binary, savedSession.conversationId);
 			}
 
