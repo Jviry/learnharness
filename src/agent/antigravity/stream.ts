@@ -1,6 +1,6 @@
 import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
 import { createHash } from "node:crypto";
-import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
 import { createInterface } from "node:readline";
@@ -169,15 +169,21 @@ export async function materializeToolResultImages(
 	return { ...result, content };
 }
 
-async function formatConversationPrompt(messages: Message[], attachments: AttachmentWriter): Promise<string> {
+async function formatConversationPrompt(
+	messages: Message[],
+	attachments: AttachmentWriter,
+	titleHeader?: string | null,
+): Promise<string> {
 	const conversation = messages.filter((m) => m.role !== "system");
 	if (conversation.length === 1 && conversation[0]?.role === "user") {
-		return extractText(conversation[0].content, attachments);
+		const body = await extractText(conversation[0].content, attachments);
+		return titleHeader ? `${titleHeader}\n\n${body}` : body;
 	}
 	const parts: string[] = [];
+	if (titleHeader) parts.push(titleHeader);
 	for (const message of conversation) {
 		if (message.role === "user") {
-			parts.push(`[user]\n${await extractText(message.content, attachments)}`);
+			parts.push(`[user] ${await extractText(message.content, attachments)}`);
 		} else if (message.role === "assistant") {
 			for (const block of message.content) {
 				if (block.type === "text") parts.push(`[assistant]\n${block.text}`);
@@ -267,6 +273,8 @@ class LiveAgySession {
 	readonly ephemeral: boolean;
 	readonly chatSessionId: string | undefined;
 	readonly resumedFromSaved: boolean;
+	readonly metaFilePath: string | null;
+	readonly initialFormattedTitle: string | null;
 	agyConversationId: string | null = null;
 	lsAddress: string | null = null;
 	csrfToken: string | null = null;
@@ -285,7 +293,14 @@ class LiveAgySession {
 		cwd: string,
 		attachments: AttachmentWriter,
 		fingerprint: string,
-		meta: { binary: string; ephemeral: boolean; chatSessionId?: string; resumedFromSaved?: boolean },
+		meta: {
+			binary: string;
+			ephemeral: boolean;
+			chatSessionId?: string;
+			resumedFromSaved?: boolean;
+			metaFilePath?: string | null;
+			initialFormattedTitle?: string | null;
+		},
 	) {
 		this.child = child;
 		this.bridge = bridge;
@@ -296,6 +311,8 @@ class LiveAgySession {
 		this.ephemeral = meta.ephemeral;
 		this.chatSessionId = meta.chatSessionId;
 		this.resumedFromSaved = meta.resumedFromSaved === true;
+		this.metaFilePath = meta.metaFilePath ?? null;
+		this.initialFormattedTitle = meta.initialFormattedTitle ?? null;
 
 		child.stderr.on("data", (chunk: Buffer) => {
 			if (this.stderrBuf.length < MAX_STDERR_BYTES) {
@@ -329,9 +346,30 @@ class LiveAgySession {
 		if (meta.conversationId) this.agyConversationId = meta.conversationId;
 	}
 
+	async loadMetaFromFile(): Promise<void> {
+		if ((this.lsAddress && this.csrfToken) || !this.metaFilePath) return;
+		try {
+			const raw = await readFile(this.metaFilePath, "utf8");
+			const parsed = JSON.parse(raw) as Partial<AgySessionMeta>;
+			if (
+				typeof parsed.lsAddress === "string" && parsed.lsAddress
+				&& typeof parsed.csrfToken === "string" && parsed.csrfToken
+			) {
+				this.recordSessionMeta({
+					lsAddress: parsed.lsAddress,
+					csrfToken: parsed.csrfToken,
+					conversationId: typeof parsed.conversationId === "string" ? parsed.conversationId : (this.agyConversationId ?? ""),
+				});
+			}
+		} catch {
+			// Hook file not written yet; will retry on resultSuccess/next sync.
+		}
+	}
+
 	async syncTitle(rawTitle: string): Promise<void> {
 		const formatted = formatAgyConversationTitle(rawTitle);
 		if (this.lastSyncedTitle === formatted) return;
+		await this.loadMetaFromFile();
 		if (this.lsAddress && this.csrfToken && this.agyConversationId) {
 			const ok = await pushAgyConversationTitle(this.lsAddress, this.csrfToken, this.agyConversationId, formatted);
 			if (ok) this.lastSyncedTitle = formatted;
@@ -427,6 +465,8 @@ class LiveAgySession {
 						configHash: this.fingerprint,
 						prefixHashes: this.lastPrefixFingerprints,
 					});
+					const desired = readChatTitleForSession(this.chatSessionId) ?? this.initialFormattedTitle;
+					if (desired) void this.syncTitle(desired);
 				}
 			} else if (event.type === "textDelta") {
 				this.receivedAnyOutput = true;
@@ -464,6 +504,8 @@ class LiveAgySession {
 						configHash: this.fingerprint,
 						prefixHashes: this.lastPrefixFingerprints,
 					});
+					const desired = readChatTitleForSession(this.chatSessionId) ?? this.initialFormattedTitle;
+					if (desired) void this.syncTitle(desired);
 				}
 				this.detachTurn();
 				turn.stream.push({ type: "done", reason: "stop", message: turn.output });
@@ -705,10 +747,15 @@ export function antigravityStream(isBackground: () => boolean = () => false): St
 			let session: LiveAgySession | null = null;
 
 			try {
+				const includeTitleSync = !ephemeral && Boolean(chatSessionId);
+				const formattedTitle = includeTitleSync && chatSessionId
+					? formatAgyConversationTitle(readChatTitleForSession(chatSessionId) ?? savedSession?.title)
+					: null;
 				const prompt = resumingSaved
 					? (await Promise.all(deltaUserMessages.map((m) => (m.role === "user" ? extractText(m.content, attachments) : "")))).filter(Boolean).join("\n\n")
-					: await formatConversationPrompt(messages, attachments);
+					: await formatConversationPrompt(messages, attachments, formattedTitle);
 				const pluginDir = join(cwd, ".agents", "plugins", "learnharness");
+				const metaFilePath = includeTitleSync ? join(cwd, "session-meta.json") : null;
 				await mkdir(join(pluginDir, "rules"), { recursive: true });
 				await writeFile(join(pluginDir, "plugin.json"), JSON.stringify({ name: "learnharness" }), "utf8");
 				await writeFile(join(pluginDir, "tool-guard.mjs"), buildToolGuardScript(attachmentsDir, mcpSchemaDir), "utf8");
@@ -718,7 +765,7 @@ export function antigravityStream(isBackground: () => boolean = () => false): St
 					"utf8",
 				);
 
-				if (tools.length > 0 || !ephemeral) {
+				if (tools.length > 0) {
 					bridge = await createAgyToolBridge(
 						tools,
 						(call) => {
@@ -730,24 +777,15 @@ export function antigravityStream(isBackground: () => boolean = () => false): St
 							// when the learner answers, streamAntigravity will replay cleanly.
 							if (session) void session.destroy();
 						},
-						(meta) => {
-							session?.recordSessionMeta(meta);
-						},
 					);
-					if (tools.length > 0) {
-						await writeFile(join(pluginDir, "mcp_config.json"), bridge.mcpConfigJson, "utf8");
-					}
+					await writeFile(join(pluginDir, "mcp_config.json"), bridge.mcpConfigJson, "utf8");
 				}
 
-				const includeTitleSync = !ephemeral && Boolean(chatSessionId);
 				await writeFile(join(pluginDir, "hooks.json"), buildHooksConfigJson(includeTitleSync), "utf8");
-				const formattedTitle = includeTitleSync && chatSessionId
-					? formatAgyConversationTitle(readChatTitleForSession(chatSessionId) ?? savedSession?.title)
-					: null;
-				if (includeTitleSync && formattedTitle) {
+				if (includeTitleSync && metaFilePath) {
 					await writeFile(
 						join(pluginDir, "sync-title.mjs"),
-						buildTitleSyncScript(formattedTitle, bridge?.metaUrl, bridge?.metaToken),
+						buildTitleSyncScript(metaFilePath),
 						"utf8",
 					);
 				}
@@ -774,8 +812,9 @@ export function antigravityStream(isBackground: () => boolean = () => false): St
 					ephemeral,
 					chatSessionId,
 					resumedFromSaved: resumingSaved,
+					metaFilePath,
+					initialFormattedTitle: formattedTitle,
 				});
-				if (formattedTitle) session.lastSyncedTitle = formattedTitle;
 				session.lastPrefixFingerprints = conversation.map(messageFingerprint);
 				liveSessions.add(session);
 				session.attachTurn(model, stream, options?.signal);

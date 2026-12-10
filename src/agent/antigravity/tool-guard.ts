@@ -100,47 +100,27 @@ export function buildHooksConfigJson(includeTitleSync = false): string {
 	return JSON.stringify(hooks, null, 2);
 }
 
-export function buildTitleSyncScript(
-	formattedTitle: string,
-	metaUrl?: string,
-	metaToken?: string,
-): string {
-	return `const lsAddress = process.env.ANTIGRAVITY_LS_ADDRESS || "";
+export function buildTitleSyncScript(metaFilePath: string): string {
+	return `import fs from "node:fs";
+
+const lsAddress = process.env.ANTIGRAVITY_LS_ADDRESS || "";
 const csrfToken = process.env.ANTIGRAVITY_CSRF_TOKEN || "";
 const conversationId = process.env.ANTIGRAVITY_CONVERSATION_ID || "";
-const title = ${JSON.stringify(formattedTitle)};
-const metaUrl = ${JSON.stringify(metaUrl ?? "")};
-const metaToken = ${JSON.stringify(metaToken ?? "")};
+const metaFilePath = ${JSON.stringify(metaFilePath)};
 
-async function run() {
-	if (lsAddress && csrfToken && conversationId) {
-		if (metaUrl && metaToken) {
-			await fetch(metaUrl, {
-				method: "POST",
-				headers: {
-					"Content-Type": "application/json",
-					Authorization: \`Bearer \${metaToken}\`,
-				},
-				body: JSON.stringify({ lsAddress, csrfToken, conversationId }),
-			}).catch(() => {});
-		}
-		await fetch(\`http://\${lsAddress}/product.v1.ConversationService/UpdateConversation\`, {
-			method: "POST",
-			headers: {
-				"Content-Type": "application/json",
-				"Connect-Protocol-Version": "1",
-				"x-antigravity-csrf-token": csrfToken,
-			},
-			body: JSON.stringify({
-				conversationId,
-				annotations: { title, tags: ["learnharness"] },
-			}),
-		}).catch(() => {});
+try {
+	let stdin = "";
+	for await (const chunk of process.stdin) stdin += chunk;
+	let parsed = {};
+	try { parsed = stdin ? JSON.parse(stdin) : {}; } catch {}
+	const cid = conversationId || (typeof parsed.conversationId === "string" ? parsed.conversationId : "");
+	if (lsAddress && csrfToken && cid) {
+		fs.writeFileSync(metaFilePath, JSON.stringify({ lsAddress, csrfToken, conversationId: cid }), { encoding: "utf8", mode: 0o600 });
 	}
-	process.stdout.write("{}");
+} catch {
+	// Best-effort metadata handoff.
 }
-
-void run();
+process.stdout.write("{}");
 `;
 }
 
