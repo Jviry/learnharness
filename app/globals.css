@@ -249,7 +249,7 @@ body {
    font takes it, and CMU (a single 700 face) snaps to its nearest
    available weight — the same rendering it already had. */
 .font-title {
-	font-weight: 900;
+	font-weight: 700;
 }
 
 .lh-prose :where(strong, b) {
@@ -958,7 +958,7 @@ header:has(> [data-right-panel-reveal]:not([hidden])) > [data-top-bar-flow] {
    utilities read these vars; Source Sans 3 remains the default/loading face. */
 @theme {
 	--font-prose: var(--font-sans3), ui-sans-serif, system-ui, sans-serif;
-	--font-title: "lh-cmu", serif;
+	--font-title: var(--font-geist), ui-sans-serif, system-ui, sans-serif;
 }
 
 /* Card enter (owner round, 2026-10-05): the transcript cards' one-shot
