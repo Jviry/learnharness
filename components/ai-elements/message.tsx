@@ -397,8 +397,9 @@ export const streamdownRehypePlugins = [
 ] as NonNullable<StreamdownProps["rehypePlugins"]>;
 
 export const MessageResponse = memo(
-  ({ className, children, streaming = false, mode, parseIncompleteMarkdown, ...props }: MessageResponseProps) => {
-    const renderMode = mode ?? (streaming || props.isAnimating ? "streaming" : "static");
+  ({ className, children, streaming = false, mode, parseIncompleteMarkdown, isAnimating, animated, caret, ...props }: MessageResponseProps) => {
+    const animating = isAnimating ?? streaming;
+    const renderMode = mode ?? (animating ? "streaming" : "static");
     const repair = parseIncompleteMarkdown ?? (renderMode === "streaming");
     // Streamdown's memo compares mode, but not parseIncompleteMarkdown.
     // Explicit repair overrides can change even with identical text/mode.
@@ -426,6 +427,9 @@ export const MessageResponse = memo(
         remend={streamdownRemend}
         mode={renderMode}
         parseIncompleteMarkdown={repair}
+        isAnimating={animating}
+        animated={animated ?? animating}
+        caret={caret ?? (animating ? "block" : undefined)}
         {...props}
       >
         {content}
