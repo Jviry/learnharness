@@ -25,6 +25,7 @@ import { ACP_MCP_SERVER_NAME, createDirectMcpServer, type DirectMcpServer } from
 import { selectAntigravityModel } from "./model-selection.ts";
 import { ensureNonEmptyAcpPrompt, hasAcpPromptContent, toAcpPromptBlocks } from "./transcript.ts";
 import { agyDiagnostic, agyDiagnosticEnabled, createAgyActionDiagnostics } from "./diagnostics.ts";
+import { cleanEphemeralAgyConversation, stageAcpTitleSyncHook, syncAcpTurnTitles, unregisterAcpLsSession } from "./title-sync.ts";
 
 export type RunAcpBinaryOptions = { cwd: string; env: NodeJS.ProcessEnv };
 export type RunAcpBinary = (args: string[], options: RunAcpBinaryOptions) => ChildProcessWithoutNullStreams | null;
@@ -659,12 +660,23 @@ export function createAcpFrontendAgent(base: Agent, onUsageOrOpts?: ((usage: Ass
 			{
 				if (chatId && (await retiringSessions.get(chatId) === false || liveChatSessions.has(chatId))) throw new Error("The previous Antigravity process did not stop; its session cannot be safely resumed");
 				await mkdir(tempDir, { mode: 0o700 });
+				const realAcp = runAcp === defaultRunAcp;
+				let metaFilePath: string | undefined;
+				let activeSessionId: string | undefined;
+				let titleSyncPromise: Promise<void> | undefined;
+				if (realAcp && chatId) metaFilePath = await stageAcpTitleSyncHook(tempDir).catch(() => undefined);
 				let client: AcpClient | undefined;
 				let mcp: DirectMcpServer | null = null;
 				let cleanPromise: Promise<boolean> | undefined;
 				const cleanup = () => {
 					if (cleanPromise) return cleanPromise;
-					const retiring = Promise.resolve().then(async () => client ? client.closeAndWait() : true);
+					const retiring = Promise.resolve().then(async () => {
+						if (titleSyncPromise) {
+							await Promise.race([titleSyncPromise, new Promise<void>(resolve => setTimeout(resolve, 1_500))]).catch(() => {});
+						}
+						if (metaFilePath) unregisterAcpLsSession(metaFilePath);
+						return client ? client.closeAndWait() : true;
+					});
 					if (chatId) {
 						retiringSessions.set(chatId, retiring);
 						void retiring.then(stopped => { if (stopped && retiringSessions.get(chatId) === retiring) retiringSessions.delete(chatId); });
@@ -672,7 +684,13 @@ export function createAcpFrontendAgent(base: Agent, onUsageOrOpts?: ((usage: Ass
 					cleanPromise = Promise.resolve().then(async () => {
 						await mcp?.close().catch(() => {});
 						const stopped = await retiring;
-						if (stopped) await rm(tempDir, { recursive: true, force: true }).catch(() => {});
+						if (stopped) {
+							await rm(tempDir, { recursive: true, force: true }).catch(() => {});
+							if (realAcp && !chatId && activeSessionId) {
+								const binary = getAntigravityBinary();
+								if (binary) void cleanEphemeralAgyConversation(binary, activeSessionId);
+							}
+						}
 						return stopped;
 					});
 					return cleanPromise;
@@ -727,6 +745,10 @@ export function createAcpFrontendAgent(base: Agent, onUsageOrOpts?: ((usage: Ass
 					}
 					if (typeof created?.sessionId !== "string" || !created.sessionId) throw new Error("agy acp returned no session id");
 					if (chatId && (created.sessionId.length > 1024 || /[\u0000-\u001f\u007f]/.test(created.sessionId))) throw new Error("agy acp returned an invalid session id");
+					activeSessionId = created.sessionId;
+					if (realAcp && chatId && metaFilePath) {
+						titleSyncPromise = syncAcpTurnTitles(metaFilePath, chatId, created.sessionId).catch(() => {});
+					}
 					await selectAntigravityModel(client, created, model.id, level, { signal });
 					// A fresh native setup must complete authenticated discovery of
 					// this run's exact registry before any prompt can be admitted.

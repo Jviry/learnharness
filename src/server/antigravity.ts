@@ -1,5 +1,6 @@
 import { antigravityEnabled, refreshAntigravityCatalog } from "./antigravity-config.ts";
 import { subscriptionRequestOrigin } from "./web-subscription-http.ts";
+export { syncAntigravityChatTitle } from "../agent/antigravity/title-sync.ts";
 
 /** Explicit Settings check: bypass cached installation and model metadata. */
 export async function antigravityInstallationStatus(force = true) {
